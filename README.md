@@ -152,11 +152,20 @@ output "proxies" {
       api_key_file = "~/.anthropic/api_key"
       port         = 18081
     },
+    # Client certificate auth (e.g. Red Hat CDN entitlements)
+    {
+      name      = "rhel-cdn"
+      target    = "https://cdn.redhat.com"
+      auth      = "client-cert"
+      cert_file = "~/.rhsm/entitlement.pem"
+      key_file  = "~/.rhsm/entitlement-key.pem"
+      port      = 18082
+    },
     # No-auth passthrough proxy
     {
       name   = "internal"
       target = "https://internal.api.example.com"
-      port   = 18082
+      port   = 18083
     },
   ]
 }
@@ -165,8 +174,10 @@ output "proxies" {
 Fields (per proxy):
 - `name` (required) — unique identifier for this proxy
 - `target` (required) — upstream URL to forward requests to
-- `auth` (optional) — `"gcp"`, `"api-key"`, or omit for no authentication
+- `auth` (optional) — `"gcp"`, `"api-key"`, `"client-cert"`, or omit for no authentication
 - `api_key_file` (required for `api-key` auth) — local path to API key file (~ expanded)
+- `cert_file` (required for `client-cert` auth) — local path to TLS client certificate (~ expanded)
+- `key_file` (required for `client-cert` auth) — local path to TLS client private key (~ expanded)
 - `port` (optional, default 18080) — remote port on VM for the tunnel
 
 ### Usage

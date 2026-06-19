@@ -2,10 +2,20 @@ package proxy
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -237,6 +247,100 @@ func TestProxyNoAuth(t *testing.T) {
 	}
 }
 
+func TestProxyClientCertAuth(t *testing.T) {
+	// Fake upstream that echoes whether a client certificate was presented
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+			_, _ = w.Write([]byte("cert:" + r.TLS.PeerCertificates[0].Subject.CommonName))
+		} else {
+			_, _ = w.Write([]byte("no-cert"))
+		}
+	}))
+
+	// Generate a self-signed cert for testing
+	certPEM, keyPEM, caCertPEM := generateTestCert(t)
+	certFile := filepath.Join(t.TempDir(), "client.pem")
+	keyFile := filepath.Join(t.TempDir(), "client-key.pem")
+	os.WriteFile(certFile, certPEM, 0600)
+	os.WriteFile(keyFile, keyPEM, 0600)
+
+	// Configure upstream to request (but not require) client certs
+	caCertPool := x509.NewCertPool()
+	caCertPool.AppendCertsFromPEM(caCertPEM)
+	upstream.TLS = &tls.Config{
+		ClientAuth: tls.RequestClientCert,
+		ClientCAs:  caCertPool,
+	}
+	upstream.StartTLS()
+	defer upstream.Close()
+
+	// Create proxy with client-cert auth, using upstream's CA as trusted
+	p, err := New(upstream.URL, "client-cert", "",
+		WithClientCert(certFile, keyFile),
+		WithTransport(upstream.Client().Transport))
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
+
+	// Override the transport: we need both the client cert AND the upstream's CA
+	clientCert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		t.Fatalf("LoadX509KeyPair error: %v", err)
+	}
+	p.transport = &http.Transport{
+		TLSClientConfig: &tls.Config{
+			Certificates:       []tls.Certificate{clientCert},
+			RootCAs:            caCertPool,
+			InsecureSkipVerify: true,
+		},
+	}
+
+	ctx := context.Background()
+	port, err := p.Start(ctx)
+	if err != nil {
+		t.Fatalf("Start() error: %v", err)
+	}
+	defer func() { _ = p.Stop(ctx) }()
+
+	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/test", port))
+	if err != nil {
+		t.Fatalf("proxy request error: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, _ := io.ReadAll(resp.Body)
+	if !strings.HasPrefix(string(body), "cert:") {
+		t.Errorf("expected client cert to be presented, got %q", string(body))
+	}
+}
+
+func TestProxyClientCertMissingFiles(t *testing.T) {
+	_, err := New("https://example.com", "client-cert", "")
+	if err == nil {
+		t.Error("New() expected error for client-cert without cert/key files")
+	}
+	if !strings.Contains(err.Error(), "cert_file and key_file") {
+		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+func TestProxyClientCertBadFiles(t *testing.T) {
+	dir := t.TempDir()
+	certFile := filepath.Join(dir, "bad.pem")
+	keyFile := filepath.Join(dir, "bad-key.pem")
+	os.WriteFile(certFile, []byte("not a cert"), 0600)
+	os.WriteFile(keyFile, []byte("not a key"), 0600)
+
+	_, err := New("https://example.com", "client-cert", "",
+		WithClientCert(certFile, keyFile))
+	if err == nil {
+		t.Error("New() expected error for invalid cert/key files")
+	}
+	if !strings.Contains(err.Error(), "loading client certificate") {
+		t.Errorf("unexpected error: %v", err)
+	}
+}
+
 func TestProxyGCPTokenError(t *testing.T) {
 	// Fake upstream — should never be reached
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -408,4 +512,63 @@ func TestProxyStartStop(t *testing.T) {
 	if err := p.Stop(ctx); err != nil {
 		t.Errorf("Stop() error: %v", err)
 	}
+}
+
+// generateTestCert creates a self-signed CA and client certificate for testing.
+// Returns PEM-encoded client cert, client key, and CA cert.
+func generateTestCert(t *testing.T) (certPEM, keyPEM, caCertPEM []byte) {
+	t.Helper()
+
+	// Generate CA key
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generating CA key: %v", err)
+	}
+
+	caTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Test CA"},
+		NotBefore:             time.Now(),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+	}
+
+	caCertDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("creating CA cert: %v", err)
+	}
+
+	caCertPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caCertDER})
+
+	// Generate client key
+	clientKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generating client key: %v", err)
+	}
+
+	clientTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "test-client"},
+		NotBefore:    time.Now(),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+
+	clientCertDER, err := x509.CreateCertificate(rand.Reader, clientTemplate, caTemplate, &clientKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("creating client cert: %v", err)
+	}
+
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: clientCertDER})
+
+	keyBytes, err := x509.MarshalECPrivateKey(clientKey)
+	if err != nil {
+		t.Fatalf("marshaling client key: %v", err)
+	}
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyBytes})
+
+	return certPEM, keyPEM, caCertPEM
 }

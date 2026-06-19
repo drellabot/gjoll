@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"log"
 	"net"
@@ -29,8 +30,10 @@ func singleJoiningSlash(a, b string) string {
 // Proxy is a reverse HTTP proxy that optionally injects authentication headers.
 type Proxy struct {
 	targetURL *url.URL
-	authMode  string             // "gcp", "api-key", or "" (no auth)
+	authMode  string             // "gcp", "api-key", "client-cert", or "" (no auth)
 	apiKey    string             // for api-key mode
+	certFile  string             // for client-cert mode
+	keyFile   string             // for client-cert mode
 	tokenSrc  oauth2.TokenSource // for gcp mode, injectable for testing
 	transport http.RoundTripper  // custom base transport (for testing TLS)
 	listener  net.Listener
@@ -51,6 +54,14 @@ func WithTokenSource(ts oauth2.TokenSource) Option {
 func WithTransport(t http.RoundTripper) Option {
 	return func(p *Proxy) {
 		p.transport = t
+	}
+}
+
+// WithClientCert sets the TLS client certificate and key file paths (for client-cert auth).
+func WithClientCert(certFile, keyFile string) Option {
+	return func(p *Proxy) {
+		p.certFile = certFile
+		p.keyFile = keyFile
 	}
 }
 
@@ -82,6 +93,22 @@ func New(target, authMode, apiKey string, opts ...Option) (*Proxy, error) {
 			return nil, fmt.Errorf("initializing GCP credentials: %w", err)
 		}
 		p.tokenSrc = ts
+	}
+
+	// Initialize client-cert transport if needed and not injected via WithTransport
+	if authMode == "client-cert" && p.transport == nil {
+		if p.certFile == "" || p.keyFile == "" {
+			return nil, fmt.Errorf("client-cert auth requires cert_file and key_file")
+		}
+		cert, err := tls.LoadX509KeyPair(p.certFile, p.keyFile)
+		if err != nil {
+			return nil, fmt.Errorf("loading client certificate: %w", err)
+		}
+		p.transport = &http.Transport{
+			TLSClientConfig: &tls.Config{
+				Certificates: []tls.Certificate{cert},
+			},
+		}
 	}
 
 	return p, nil

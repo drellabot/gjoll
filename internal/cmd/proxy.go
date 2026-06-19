@@ -42,12 +42,13 @@ func startProxies(ctx context.Context, proxies []config.ProxyConfig) (*proxySet,
 	ps := &proxySet{}
 
 	for _, cfg := range proxies {
-		if cfg.Auth != "" && cfg.Auth != "gcp" && cfg.Auth != "api-key" {
+		if cfg.Auth != "" && cfg.Auth != "gcp" && cfg.Auth != "api-key" && cfg.Auth != "client-cert" {
 			ps.stop(ctx)
-			return nil, fmt.Errorf("proxy %q: invalid auth mode %q (must be 'gcp', 'api-key', or empty)", cfg.Name, cfg.Auth)
+			return nil, fmt.Errorf("proxy %q: invalid auth mode %q (must be 'gcp', 'api-key', 'client-cert', or empty)", cfg.Name, cfg.Auth)
 		}
 
 		var apiKey string
+		var opts []proxy.Option
 		if cfg.Auth == "api-key" {
 			if cfg.APIKeyFile == "" {
 				ps.stop(ctx)
@@ -66,6 +67,25 @@ func startProxies(ctx context.Context, proxies []config.ProxyConfig) (*proxySet,
 				return nil, fmt.Errorf("proxy %q: reading api key from %s: %w", cfg.Name, cfg.APIKeyFile, err)
 			}
 			apiKey = strings.TrimSpace(string(apiKeyBytes))
+		} else if cfg.Auth == "client-cert" {
+			if cfg.CertFile == "" || cfg.KeyFile == "" {
+				ps.stop(ctx)
+				return nil, fmt.Errorf("proxy %q: cert_file and key_file must be set for client-cert auth", cfg.Name)
+			}
+
+			certPath, err := remote.ExpandTilde(cfg.CertFile)
+			if err != nil {
+				ps.stop(ctx)
+				return nil, fmt.Errorf("proxy %q: expanding cert_file path: %w", cfg.Name, err)
+			}
+
+			keyPath, err := remote.ExpandTilde(cfg.KeyFile)
+			if err != nil {
+				ps.stop(ctx)
+				return nil, fmt.Errorf("proxy %q: expanding key_file path: %w", cfg.Name, err)
+			}
+
+			opts = append(opts, proxy.WithClientCert(certPath, keyPath))
 		}
 
 		authDesc := cfg.Auth
@@ -74,7 +94,7 @@ func startProxies(ctx context.Context, proxies []config.ProxyConfig) (*proxySet,
 		}
 		fmt.Printf("Starting proxy %q to %s (auth: %s)...\n", cfg.Name, cfg.Target, authDesc)
 
-		p, err := proxy.New(cfg.Target, cfg.Auth, apiKey)
+		p, err := proxy.New(cfg.Target, cfg.Auth, apiKey, opts...)
 		if err != nil {
 			ps.stop(ctx)
 			return nil, fmt.Errorf("proxy %q: creating proxy: %w", cfg.Name, err)

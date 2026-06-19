@@ -15,8 +15,10 @@ type FileMapping struct {
 type ProxyConfig struct {
 	Name       string `json:"name"`         // proxy name (must be unique per instance)
 	Target     string `json:"target"`       // upstream URL (e.g., https://api.anthropic.com)
-	Auth       string `json:"auth"`         // "gcp", "api-key", or "" (no auth)
+	Auth       string `json:"auth"`         // "gcp", "api-key", "client-cert", or "" (no auth)
 	APIKeyFile string `json:"api_key_file"` // local path to API key file (for api-key auth)
+	CertFile   string `json:"cert_file"`    // local path to TLS client certificate (for client-cert auth)
+	KeyFile    string `json:"key_file"`     // local path to TLS client key (for client-cert auth)
 	Port       int    `json:"port"`         // remote tunnel port (default 18080)
 }
 
@@ -105,6 +107,12 @@ func ParseOutputs(data []byte) (*Outputs, error) {
 				}
 				if apiKeyFile, ok := m["api_key_file"].(string); ok {
 					p.APIKeyFile = apiKeyFile
+				}
+				if certFile, ok := m["cert_file"].(string); ok {
+					p.CertFile = certFile
+				}
+				if keyFile, ok := m["key_file"].(string); ok {
+					p.KeyFile = keyFile
 				}
 				if port, ok := m["port"].(float64); ok {
 					p.Port = int(port)
